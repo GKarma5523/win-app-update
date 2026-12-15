@@ -13,7 +13,10 @@ Lists installed Windows apps that have updates available, lets you choose which 
 ```powershell
 .\Check-AppUpdates.ps1                          # check, pick, update
 .\Check-AppUpdates.ps1 -CheckOnly               # list updates only, no elevation, no installs
-.\Check-AppUpdates.ps1 -IncludeWindowsUpdate    # also check Windows Update
+.\Check-AppUpdates.ps1 -IncludeWindowsUpdate    # also list Windows Update / Microsoft Update (Office etc.)
+.\Check-AppUpdates.ps1 -StoreScan               # ask the Microsoft Store to scan for app updates
+.\Check-AppUpdates.ps1 -FindWingetMatches       # search winget for packages matching unmanaged software (slower)
+.\Check-AppUpdates.ps1 -SkipInventory           # skip the unmanaged-software report
 .\Check-AppUpdates.ps1 -CsvPath "$env:USERPROFILE\Desktop\updates.csv"
 ```
 
@@ -26,7 +29,7 @@ Set-ExecutionPolicy -Scope Process Bypass
 ## What it does
 
 1. **Elevates once.** Relaunches itself as administrator so you approve a single UAC prompt instead of one per installer. Skipped with `-CheckOnly`.
-2. **Lists updates.** Runs `winget upgrade` and shows a numbered table (name, ID, installed version, available version).
+2. **Lists updates.** Checks winget (including Microsoft Store apps), Chocolatey, and Scoop (each only if installed) and shows one numbered table with a Source column. Duplicates across managers are collapsed, and pinned Chocolatey packages are skipped.
 3. **Asks what to update.** Enter `A` for all, numbers like `1,3,5` for specific apps, or `N` / Enter to skip.
 4. **Updates each selected app:**
    - Finds the app's running processes by matching them to its install folder.
@@ -35,6 +38,18 @@ Set-ExecutionPolicy -Scope Process Bypass
    - Reopens apps that were open with a window, launched normally (not elevated).
 5. **Prints a summary** with the result and whether each app was restarted.
 6. **Updates PowerShell last** (see below).
+
+## Beyond winget
+
+| Source | How it's checked | Updated by the script? |
+|---|---|---|
+| winget / Microsoft Store | `winget upgrade` | Yes |
+| Chocolatey | `choco outdated` | Yes (`choco upgrade`) |
+| Scoop | `scoop status` | Yes (`scoop update`) |
+| Windows Update + Microsoft Update (Office, etc.) | PSWindowsUpdate, with `-IncludeWindowsUpdate` | **List only**, since these can require a restart |
+| Everything else | Unmanaged-software report | No |
+
+**Unmanaged-software report:** uses `winget list` to find desktop installs winget can't match to a package, minus anything Chocolatey or Scoop manages. These have no update feed the script can check, so it lists them for you to update with their own updater or the vendor's site. With `-FindWingetMatches` it also searches winget for each one and shows a package ID when there is exactly one exact-name match.
 
 ## PowerShell self-update
 
@@ -49,8 +64,11 @@ PowerShell can't replace files it is running from. If `Microsoft.PowerShell` (or
 
 ## Limitations
 
-- **Winget-managed apps only.** Software winget can't match won't appear.
+- **Not everything is checkable.** Software installed from a vendor download with no package-manager entry only appears in the unmanaged report.
 - **Unknown versions are skipped.** `winget upgrade` omits apps with an unknown installed version, the same ones `--all` would skip.
+- **Scoop under admin.** Scoop may refuse to update apps from an elevated window. If so, run `scoop update *` from a normal PowerShell.
+- **Scoop output parsing.** Scoop is read as objects. If your Scoop shim returns plain text, its updates won't be listed.
+- **Name-matching heuristics.** The unmanaged report subtracts Chocolatey/Scoop apps by name, and `-FindWingetMatches` strips version text from names, so occasional misses or false matches are possible.
 - **Background-only apps** (tray apps with no window) are closed for the update but not restarted.
 - **Process detection** depends on the install location in the registry or Store package. Apps it can't match are updated without being closed first.
 - **Moved exe paths.** If an app's exe moves with the new version, the script falls back to its Start Menu shortcut.

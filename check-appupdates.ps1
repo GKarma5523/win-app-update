@@ -1,25 +1,39 @@
 <#
 .SYNOPSIS
-    Lists installed apps with updates available, lets you pick which to install,
-    closes and restarts running apps around their update, and updates PowerShell last.
+    Checks installed software for updates across winget, Chocolatey, Scoop, the
+    Microsoft Store and (optionally) Microsoft Update, lets you pick what to install,
+    closes/restarts running apps around updates, and updates PowerShell last.
+    Also reports installed software that has no update source this script can check.
 
 .PARAMETER IncludeWindowsUpdate
-    Also check Windows Update (uses the PSWindowsUpdate module).
+    Also list pending Windows Update / Microsoft Update items (Office etc.). List only.
 
 .PARAMETER CheckOnly
     List updates only. No elevation, no installs.
 
+.PARAMETER StoreScan
+    Ask the Microsoft Store to scan for app updates.
+
+.PARAMETER SkipInventory
+    Skip the "unmanaged software" report.
+
+.PARAMETER FindWingetMatches
+    For unmanaged software, search winget for a matching package (slower).
+
 .PARAMETER CsvPath
-    Optional path to export the app update list as CSV.
+    Optional path to export the update list as CSV.
 
 .EXAMPLE
     .\Check-AppUpdates.ps1
-    .\Check-AppUpdates.ps1 -CheckOnly
+    .\Check-AppUpdates.ps1 -CheckOnly -FindWingetMatches
 #>
 [CmdletBinding()]
 param(
     [switch]$IncludeWindowsUpdate,
     [switch]$CheckOnly,
+    [switch]$StoreScan,
+    [switch]$SkipInventory,
+    [switch]$FindWingetMatches,
     [string]$CsvPath
 )
 
@@ -30,39 +44,95 @@ $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIden
 if (-not $isAdmin -and -not $CheckOnly) {
     Write-Host "Relaunching as administrator (approve the UAC prompt once)..." -ForegroundColor Yellow
     $argList = @('-NoProfile', '-NoExit', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"")
-    if ($IncludeWindowsUpdate) { $argList += '-IncludeWindowsUpdate' }
-    if ($CsvPath)              { $argList += '-CsvPath', "`"$CsvPath`"" }
+    foreach ($sw in 'IncludeWindowsUpdate', 'StoreScan', 'SkipInventory', 'FindWingetMatches') {
+        if ($PSBoundParameters[$sw]) { $argList += "-$sw" }
+    }
+    if ($CsvPath) { $argList += '-CsvPath', "`"$CsvPath`"" }
     Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList $argList -Verb RunAs
     return
 }
 
-# --- Helpers: find, close, and restart an app's running processes ---
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
-# Never touched: PowerShell, terminals, winget itself, and the shell.
+# ============================ Helpers ============================
+
+# Never touched: PowerShell, terminals, winget, and the shell.
 $ProtectedProcesses = @('powershell', 'pwsh', 'WindowsTerminal', 'OpenConsole', 'conhost', 'cmd', 'winget', 'explorer')
+
+function Get-Key { param([string]$s) ($s -replace '[^a-zA-Z0-9]', '').ToLower() }
+
+function Read-WingetTable {
+    # Parses winget's text table (upgrade / list / search) by header column positions.
+    param([string[]]$Lines)
+    $hIdx = -1
+    for ($k = 0; $k -lt $Lines.Count; $k++) {
+        if ($Lines[$k] -match 'Name\s+Id\s+Version') { $hIdx = $k; break }
+    }
+    if ($hIdx -lt 0) { return @() }
+
+    $h = $Lines[$hIdx]
+    $h = $h.Substring($h.IndexOf('Name'))
+    $cols = [ordered]@{}
+    foreach ($c in 'Name', 'Id', 'Version', 'Available', 'Source') {
+        $p = $h.IndexOf($c, [StringComparison]::Ordinal)
+        if ($p -ge 0) { $cols[$c] = $p }
+    }
+    $names = @($cols.Keys)
+
+    $out = for ($k = $hIdx + 2; $k -lt $Lines.Count; $k++) {
+        $l = $Lines[$k]
+        if ($l -match '^\d+ (upgrades?|package\(s\))' -or $l -match 'explicit targeting') { break }
+        if ($l.Trim().Length -eq 0 -or $l.Length -le $cols['Id']) { continue }
+
+        $o = [ordered]@{ Name = ''; Id = ''; Version = ''; Available = ''; Source = '' }
+        for ($i = 0; $i -lt $names.Count; $i++) {
+            $start = $cols[$names[$i]]
+            $end   = if ($i + 1 -lt $names.Count) { $cols[$names[$i + 1]] } else { $l.Length }
+            if ($start -ge $l.Length) { continue }
+            if ($end -gt $l.Length) { $end = $l.Length }
+            $o[$names[$i]] = $l.Substring($start, $end - $start).Trim()
+        }
+        [pscustomobject]$o
+    }
+    if ($out) { @($out) } else { @() }
+}
 
 function Get-AppLocations {
     param($App)
     $name = $App.Name.TrimEnd([char]0x2026).Trim()
     $locs = @()
 
-    $keys = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
-            'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
-            'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
-    foreach ($e in (Get-ItemProperty $keys -ErrorAction SilentlyContinue)) {
-        if (-not $e.DisplayName -or -not $e.DisplayName.StartsWith($name, [StringComparison]::OrdinalIgnoreCase)) { continue }
-        if ($e.InstallLocation) {
-            $locs += $e.InstallLocation.Trim('"')
+    switch ($App.Source) {
+        'choco' {
+            if ($env:ChocolateyInstall) { $locs += Join-Path $env:ChocolateyInstall "lib\$($App.Id)" }
         }
-        elseif ($e.DisplayIcon) {
-            $icon = ($e.DisplayIcon -replace ',-?\d+$', '').Trim('"')
-            if ($icon -and (Test-Path -LiteralPath $icon)) { $locs += Split-Path $icon -Parent }
+        'scoop' {
+            $root = if ($env:SCOOP) { $env:SCOOP } else { Join-Path $env:USERPROFILE 'scoop' }
+            $locs += Join-Path $root "apps\$($App.Id)"
         }
-    }
-
-    # Microsoft Store (MSIX) apps
-    foreach ($p in (Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq $App.Id })) {
-        $locs += $p.InstallLocation
+        default {
+            $keys = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+                    'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
+                    'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
+            $entries = @(Get-ItemProperty $keys -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName })
+            $match = @($entries | Where-Object { $_.DisplayName -eq $name })
+            if (-not $match) {
+                $match = @($entries | Where-Object { $_.DisplayName.StartsWith($name, [StringComparison]::OrdinalIgnoreCase) })
+            }
+            foreach ($e in $match) {
+                if ($e.InstallLocation) {
+                    $locs += $e.InstallLocation.Trim('"')
+                }
+                elseif ($e.DisplayIcon) {
+                    $icon = ($e.DisplayIcon -replace ',-?\d+$', '').Trim('"')
+                    if ($icon -and (Test-Path -LiteralPath $icon)) { $locs += Split-Path $icon -Parent }
+                }
+            }
+            # Microsoft Store (MSIX) apps
+            foreach ($p in (Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq $App.Id })) {
+                $locs += $p.InstallLocation
+            }
+        }
     }
 
     # Ignore overly broad folders so we never match unrelated processes
@@ -119,7 +189,6 @@ function Start-AppAgain {
             $target = $path
         }
         else {
-            # Exe path moved with the new version: fall back to the Start Menu shortcut
             $lnk = Get-ChildItem "$env:ProgramData\Microsoft\Windows\Start Menu\Programs",
                                  "$env:APPDATA\Microsoft\Windows\Start Menu\Programs" `
                        -Recurse -Filter *.lnk -ErrorAction SilentlyContinue |
@@ -127,68 +196,107 @@ function Start-AppAgain {
                    Select-Object -First 1
             if ($lnk) { $target = $lnk.FullName }
         }
-        if ($target) {
-            Start-Process -FilePath explorer.exe -ArgumentList "`"$target`""
-        }
-        else {
-            Write-Warning "  Couldn't find $AppName to restart it. Open it manually."
-        }
+        if ($target) { Start-Process -FilePath explorer.exe -ArgumentList "`"$target`"" }
+        else { Write-Warning "  Couldn't find $AppName to restart it. Open it manually." }
     }
 }
 
-# --- App updates via the winget CLI ---
+function Get-UnmanagedApps {
+    # Desktop installs winget can't match to a package, minus anything choco/scoop manages.
+    $rows = @(Read-WingetTable @(winget list --accept-source-agreements 2>&1 | Out-String -Stream))
+    $managed = @()
+    if (Get-Command choco -ErrorAction SilentlyContinue) {
+        try { $managed += @(choco list --local-only -r 2>$null | ForEach-Object { ($_ -split '\|')[0] }) } catch {}
+    }
+    if (Get-Command scoop -ErrorAction SilentlyContinue) {
+        try { $managed += @(scoop list 6>$null | Where-Object { $_ -isnot [string] } | ForEach-Object { $_.Name }) } catch {}
+    }
+    $managed = @($managed | Where-Object { $_ -and $_.Length -ge 4 })
+
+    foreach ($r in $rows) {
+        if ($r.Source -or $r.Id -notlike 'ARP\*') { continue }
+        $n = $r.Name
+        if ($managed | Where-Object { $n -like "*$_*" }) { continue }
+        [pscustomobject]@{ Name = $n; Version = $r.Version; WingetMatch = '' }
+    }
+}
+
+function Find-WingetMatch {
+    param([string]$Name)
+    $clean = ($Name -replace '\(.*?\)', '' -replace '\s+v?\d+(\.\d+)*.*$', '').Trim()
+    if ($clean.Length -lt 3) { return '' }
+    $r = @(Read-WingetTable @(winget search --name "$clean" --exact --accept-source-agreements 2>&1 | Out-String -Stream))
+    if ($r.Count -eq 1) { return $r[0].Id }
+    return ''
+}
+
+# ============================ Gather updates ============================
+
 if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
     Write-Error "winget not found. Install 'App Installer' from the Microsoft Store."
     exit 1
 }
 
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-
-Write-Host "Checking installed apps for updates..." -ForegroundColor Cyan
-$lines = @(winget upgrade --accept-source-agreements 2>&1 | Out-String -Stream)
-
-# Find the table header, then slice each row by the header's column positions
-$hIdx = -1
-for ($k = 0; $k -lt $lines.Count; $k++) {
-    if ($lines[$k] -match 'Name\s+Id\s+Version\s+Available') { $hIdx = $k; break }
+if ($StoreScan -and $isAdmin) {
+    Write-Host "Triggering Microsoft Store update scan..." -ForegroundColor Cyan
+    try {
+        Get-CimInstance -Namespace 'root\cimv2\mdm\dmmap' -ClassName 'MDM_EnterpriseModernAppManagement_AppManagement01' -ErrorAction Stop |
+            Invoke-CimMethod -MethodName UpdateScanMethod | Out-Null
+    }
+    catch { Write-Warning "Store scan couldn't be triggered: $($_.Exception.Message)" }
 }
 
 $updates = @()
-if ($hIdx -ge 0) {
-    $h      = $lines[$hIdx]
-    $h      = $h.Substring($h.IndexOf('Name'))
-    $cId    = $h.IndexOf('Id')
-    $cVer   = $h.IndexOf('Version')
-    $cAvail = $h.IndexOf('Available')
-    $cSrc   = $h.IndexOf('Source')
 
-    $updates = for ($k = $hIdx + 2; $k -lt $lines.Count; $k++) {
-        $l = $lines[$k]
-        if ($l -match '^\d+ upgrades? available' -or $l -match 'explicit targeting') { break }
-        if ($l.Length -le $cAvail) { continue }
+Write-Host "Checking winget (includes Microsoft Store apps)..." -ForegroundColor Cyan
+foreach ($r in @(Read-WingetTable @(winget upgrade --accept-source-agreements 2>&1 | Out-String -Stream))) {
+    if (-not $r.Available) { continue }
+    $updates += [pscustomobject]@{
+        Source = 'winget'; Name = $r.Name; Id = $r.Id
+        InstalledVersion = $r.Version; AvailableVersion = $r.Available
+    }
+}
+$wingetKeys = @($updates | ForEach-Object { Get-Key $_.Name; Get-Key ($_.Id -split '\.')[-1] })
 
-        $availEnd = if ($cSrc -gt 0 -and $l.Length -gt $cSrc) { $cSrc } else { $l.Length }
-        [pscustomobject]@{
-            Name             = $l.Substring(0, $cId).Trim()
-            Id               = $l.Substring($cId, $cVer - $cId).Trim()
-            InstalledVersion = $l.Substring($cVer, $cAvail - $cVer).Trim()
-            AvailableVersion = $l.Substring($cAvail, $availEnd - $cAvail).Trim()
+if (Get-Command choco -ErrorAction SilentlyContinue) {
+    Write-Host "Checking Chocolatey..." -ForegroundColor Cyan
+    foreach ($line in @(choco outdated -r 2>$null)) {
+        $p = "$line" -split '\|'
+        if ($p.Count -lt 4 -or $p[3] -eq 'true') { continue }   # skip malformed or pinned
+        if ($wingetKeys -contains (Get-Key $p[0])) { continue }  # already listed via winget
+        $updates += [pscustomobject]@{
+            Source = 'choco'; Name = $p[0]; Id = $p[0]
+            InstalledVersion = $p[1]; AvailableVersion = $p[2]
         }
     }
-    $updates = @($updates | Sort-Object Name)
+}
+
+if (Get-Command scoop -ErrorAction SilentlyContinue) {
+    Write-Host "Checking Scoop..." -ForegroundColor Cyan
+    try {
+        $status = @(scoop status 6>$null | Where-Object { $_ -isnot [string] -and $_.'Latest Version' })
+        foreach ($s in $status) {
+            if ($wingetKeys -contains (Get-Key $s.Name)) { continue }
+            $updates += [pscustomobject]@{
+                Source = 'scoop'; Name = $s.Name; Id = $s.Name
+                InstalledVersion = $s.'Installed Version'; AvailableVersion = $s.'Latest Version'
+            }
+        }
+    }
+    catch { Write-Warning "Scoop check failed: $($_.Exception.Message)" }
 }
 
 $deferred = @()   # PowerShell's own update, handled last
 
 if ($updates) {
     $n = 0
-    $updates = @($updates | ForEach-Object {
+    $updates = @($updates | Sort-Object Name | ForEach-Object {
         $n++
         $_ | Add-Member -NotePropertyName '#' -NotePropertyValue $n -PassThru
     })
 
-    Write-Host "`n$($updates.Count) app update(s) available:" -ForegroundColor Green
-    $updates | Format-Table '#', Name, Id, InstalledVersion, AvailableVersion -AutoSize
+    Write-Host "`n$($updates.Count) update(s) available:" -ForegroundColor Green
+    $updates | Format-Table '#', Source, Name, Id, InstalledVersion, AvailableVersion -AutoSize
 
     if ($CsvPath) {
         $updates | Export-Csv -Path $CsvPath -NoTypeInformation
@@ -217,29 +325,43 @@ if ($updates) {
 
         $results = foreach ($app in $selected) {
             # PowerShell can't update itself while running: save it for the very end
-            if ($app.Id -match '^Microsoft\.PowerShell(\.Preview)?$') {
+            if ($app.Source -eq 'winget' -and $app.Id -match '^Microsoft\.PowerShell(\.Preview)?$') {
                 $deferred += $app
                 continue
             }
 
-            Write-Host "`n[$($app.'#')/$($updates.Count)] $($app.Name) ($($app.InstalledVersion) -> $($app.AvailableVersion))" -ForegroundColor Cyan
+            Write-Host "`n[$($app.'#')/$($updates.Count)] $($app.Name) [$($app.Source)] ($($app.InstalledVersion) -> $($app.AvailableVersion))" -ForegroundColor Cyan
 
             # Remember what was open so we can reopen it afterwards
-            $procs     = @(Get-AppProcesses (Get-AppLocations $app))
-            $relaunch  = @($procs | Where-Object { $_.MainWindowHandle -ne 0 } |
-                           ForEach-Object { $_.Path } | Select-Object -Unique)
+            $procs    = @(Get-AppProcesses (Get-AppLocations $app))
+            $relaunch = @($procs | Where-Object { $_.MainWindowHandle -ne 0 } |
+                          ForEach-Object { $_.Path } | Select-Object -Unique)
 
             if ($procs) {
                 Write-Host "  Closing running app..." -ForegroundColor DarkGray
                 if (-not (Stop-AppProcesses $procs)) {
-                    [pscustomobject]@{ Name = $app.Name; Result = 'Skipped (still running)'; Restarted = $false }
+                    [pscustomobject]@{ Name = $app.Name; Source = $app.Source; Result = 'Skipped (still running)'; Restarted = $false }
                     continue
                 }
             }
 
-            winget upgrade --id $app.Id --exact --silent `
-                --accept-package-agreements --accept-source-agreements | Out-Host
-            $ok = ($LASTEXITCODE -eq 0)
+            $code = 0
+            switch ($app.Source) {
+                'winget' {
+                    winget upgrade --id $app.Id --exact --silent `
+                        --accept-package-agreements --accept-source-agreements | Out-Host
+                    $code = $LASTEXITCODE; $ok = ($code -eq 0)
+                }
+                'choco' {
+                    choco upgrade $app.Id -y --no-progress | Out-Host
+                    $code = $LASTEXITCODE; $ok = ($code -in 0, 1641, 3010)
+                }
+                'scoop' {
+                    $global:LASTEXITCODE = 0
+                    scoop update $app.Id *>&1 | Out-Host
+                    $code = $LASTEXITCODE; $ok = ($code -eq 0)
+                }
+            }
 
             if ($relaunch) {
                 Write-Host "  Restarting $($app.Name)..." -ForegroundColor DarkGray
@@ -248,7 +370,8 @@ if ($updates) {
 
             [pscustomobject]@{
                 Name      = $app.Name
-                Result    = if ($ok) { 'Updated' } else { "Failed (exit $LASTEXITCODE)" }
+                Source    = $app.Source
+                Result    = if ($ok) { 'Updated' } else { "Failed (exit $code)" }
                 Restarted = [bool]$relaunch
             }
         }
@@ -263,27 +386,68 @@ if ($updates) {
     }
 }
 else {
-    Write-Host "All winget-managed apps are up to date." -ForegroundColor Green
+    Write-Host "No updates found from winget, Chocolatey or Scoop." -ForegroundColor Green
 }
 
-# --- Optional: Windows Update ---
+# ============================ Windows / Microsoft Update (list only) ============================
+
 if ($IncludeWindowsUpdate) {
     if (-not $isAdmin) {
         Write-Warning "Windows Update check needs an elevated PowerShell. Skipping."
     }
     else {
         if (-not (Get-Module -ListAvailable -Name PSWindowsUpdate)) {
-            Install-Module PSWindowsUpdate -Force -Scope CurrentUser
+            Install-Module PSWindowsUpdate -Force -Scope CurrentUser -Repository PSGallery
         }
         Import-Module PSWindowsUpdate
-        Write-Host "`nChecking Windows Update..." -ForegroundColor Cyan
-        Get-WindowsUpdate | Format-Table KB, Size, Title -AutoSize
+        Write-Host "`nChecking Windows Update + Microsoft Update (Office, etc.)..." -ForegroundColor Cyan
+        try { Add-WUServiceManager -MicrosoftUpdate -Confirm:$false | Out-Null } catch {}
+        $wu = @(Get-WindowsUpdate -MicrosoftUpdate)
+        if ($wu) {
+            $wu | Format-Table KB, Size, Title -AutoSize
+            Write-Host "Install with: Install-WindowsUpdate -MicrosoftUpdate  (may require a restart)" -ForegroundColor DarkGray
+        }
+        else {
+            Write-Host "No pending Windows/Microsoft updates." -ForegroundColor Green
+        }
     }
 }
 
-# --- Last task: update PowerShell itself ---
+# ============================ Unmanaged software report ============================
+
+if (-not $SkipInventory) {
+    Write-Host "`nScanning for software with no update source this script can check..." -ForegroundColor Cyan
+    $unmanaged = @(Get-UnmanagedApps | Sort-Object Name)
+    if ($unmanaged) {
+        if ($FindWingetMatches) {
+            $i = 0
+            foreach ($u in $unmanaged) {
+                $i++
+                Write-Progress -Activity 'Searching winget for matches' -Status $u.Name -PercentComplete (100 * $i / $unmanaged.Count)
+                $u.WingetMatch = Find-WingetMatch $u.Name
+            }
+            Write-Progress -Activity 'Searching winget for matches' -Completed
+        }
+        Write-Host "$($unmanaged.Count) installed app(s) aren't covered:" -ForegroundColor Yellow
+        if ($FindWingetMatches) { $unmanaged | Format-Table Name, Version, WingetMatch -AutoSize }
+        else                    { $unmanaged | Format-Table Name, Version -AutoSize }
+        Write-Host "Update these with their built-in updater or the vendor's site." -ForegroundColor DarkGray
+        if ($FindWingetMatches) {
+            Write-Host "A WingetMatch means winget has a package for it; reinstalling through winget would put it under winget management." -ForegroundColor DarkGray
+        }
+        else {
+            Write-Host "Re-run with -FindWingetMatches to check whether winget has packages for them." -ForegroundColor DarkGray
+        }
+    }
+    else {
+        Write-Host "Everything installed is covered by a package manager." -ForegroundColor Green
+    }
+}
+
+# ============================ Last task: update PowerShell itself ============================
 # It can't replace files it is running from, so this window closes and a new
 # Windows PowerShell window waits for it to exit, then runs the update.
+
 if ($deferred) {
     Write-Host "`nPowerShell needs this window closed to finish its own update." -ForegroundColor Yellow
     Read-Host "Press Enter to close this window and complete the PowerShell update in a new one"
