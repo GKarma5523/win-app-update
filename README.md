@@ -66,6 +66,10 @@ PowerShell can't replace files it is running from. If `Microsoft.PowerShell` (or
 
 - **Not everything is checkable.** Software installed from a vendor download with no package-manager entry only appears in the unmanaged report.
 - **Unknown versions are skipped.** `winget upgrade` omits apps with an unknown installed version, the same ones `--all` would skip.
+- **Per-user installs.** winget refuses to update apps installed for the current user only (for example SQLite) from an administrator window. The script collects these and offers to retry them in a normal (non-admin) window via `runas /trustlevel:0x20000`.
+- **Packages winget can't upgrade.** Some publishers block winget upgrades (for example Anaconda). The summary's Detail column shows winget's last message and the exit code so you can see why.
+- **Restart notices.** If an installer's output mentions a restart, the summary flags it. The script never restarts the computer.
+- **Noisy unmanaged report.** Chrome web apps (Docs, Gmail, Sheets, and so on), Store apps, and games can show up as unmanaged. Add regex patterns to `$InventoryIgnore` near the top of the script to hide them.
 - **Scoop under admin.** Scoop may refuse to update apps from an elevated window. If so, run `scoop update *` from a normal PowerShell.
 - **Scoop output parsing.** Scoop is read as objects. If your Scoop shim returns plain text, its updates won't be listed.
 - **Name-matching heuristics.** The unmanaged report subtracts Chocolatey/Scoop apps by name, and `-FindWingetMatches` strips version text from names, so occasional misses or false matches are possible.

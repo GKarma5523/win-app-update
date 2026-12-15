@@ -61,6 +61,17 @@ $ProtectedProcesses = @('powershell', 'pwsh', 'WindowsTerminal', 'OpenConsole', 
 
 function Get-Key { param([string]$s) ($s -replace '[^a-zA-Z0-9]', '').ToLower() }
 
+function Short {
+    param([string]$s, [int]$n = 40)
+    if ($s.Length -gt $n) { $s.Substring(0, $n - 3) + '...' } else { $s }
+}
+
+# Regex patterns for entries to hide from the "unmanaged software" report. Add your own.
+$InventoryIgnore = @(
+    '^Use the entry named',
+    '^Microsoft Windows Application Compatibility'
+)
+
 function Read-WingetTable {
     # Parses winget's text table (upgrade / list / search) by header column positions.
     param([string[]]$Lines)
@@ -216,6 +227,7 @@ function Get-UnmanagedApps {
     foreach ($r in $rows) {
         if ($r.Source -or $r.Id -notlike 'ARP\*') { continue }
         $n = $r.Name
+        if ($InventoryIgnore | Where-Object { $n -match $_ }) { continue }
         if ($managed | Where-Object { $n -like "*$_*" }) { continue }
         [pscustomobject]@{ Name = $n; Version = $r.Version; WingetMatch = '' }
     }
@@ -286,7 +298,8 @@ if (Get-Command scoop -ErrorAction SilentlyContinue) {
     catch { Write-Warning "Scoop check failed: $($_.Exception.Message)" }
 }
 
-$deferred = @()   # PowerShell's own update, handled last
+$deferred = @()          # PowerShell's own update, handled last
+$userScopeFailed = @()   # per-user installs winget refuses to update from an admin window
 
 if ($updates) {
     $n = 0
@@ -296,7 +309,8 @@ if ($updates) {
     })
 
     Write-Host "`n$($updates.Count) update(s) available:" -ForegroundColor Green
-    $updates | Format-Table '#', Source, Name, Id, InstalledVersion, AvailableVersion -AutoSize
+    $updates | Select-Object '#', Source, @{ n = 'Name'; e = { Short $_.Name 38 } },
+        InstalledVersion, AvailableVersion, Id | Format-Table -Wrap -AutoSize
 
     if ($CsvPath) {
         $updates | Export-Csv -Path $CsvPath -NoTypeInformation
@@ -338,29 +352,45 @@ if ($updates) {
                           ForEach-Object { $_.Path } | Select-Object -Unique)
 
             if ($procs) {
-                Write-Host "  Closing running app..." -ForegroundColor DarkGray
+                Write-Host "  Running: $(($procs.ProcessName | Select-Object -Unique) -join ', '). Closing..." -ForegroundColor DarkGray
                 if (-not (Stop-AppProcesses $procs)) {
-                    [pscustomobject]@{ Name = $app.Name; Source = $app.Source; Result = 'Skipped (still running)'; Restarted = $false }
+                    [pscustomobject]@{ Name = (Short $app.Name 40); Source = $app.Source; Result = 'Skipped'; Restarted = $false; Detail = 'App still running' }
                     continue
                 }
             }
+            else {
+                Write-Host "  No running processes detected." -ForegroundColor DarkGray
+            }
 
             $code = 0
+            $cmdOut = @()
             switch ($app.Source) {
                 'winget' {
                     winget upgrade --id $app.Id --exact --silent `
-                        --accept-package-agreements --accept-source-agreements | Out-Host
+                        --accept-package-agreements --accept-source-agreements | Tee-Object -Variable cmdOut | Out-Host
                     $code = $LASTEXITCODE; $ok = ($code -eq 0)
                 }
                 'choco' {
-                    choco upgrade $app.Id -y --no-progress | Out-Host
+                    choco upgrade $app.Id -y --no-progress | Tee-Object -Variable cmdOut | Out-Host
                     $code = $LASTEXITCODE; $ok = ($code -in 0, 1641, 3010)
                 }
                 'scoop' {
                     $global:LASTEXITCODE = 0
-                    scoop update $app.Id *>&1 | Out-Host
+                    scoop update $app.Id *>&1 | Tee-Object -Variable cmdOut | Out-Host
                     $code = $LASTEXITCODE; $ok = ($code -eq 0)
                 }
+            }
+
+            # Keep the meaningful output lines (drop blanks and spinner characters)
+            $text = @($cmdOut | ForEach-Object { "$_".Trim() } | Where-Object { $_ -and $_ -notmatch '^[\-\\|/\s]+$' })
+            $reason = ''
+            if (-not $ok) {
+                $last = if ($text) { Short $text[-1] 60 } else { '' }
+                $reason = '[0x{0:X8}] {1}' -f $code, $last
+                if ($text -match 'administrator context') { $userScopeFailed += $app }
+            }
+            elseif ($text -match 'restart') {
+                $reason = 'Restart may be needed'
             }
 
             if ($relaunch) {
@@ -369,16 +399,48 @@ if ($updates) {
             }
 
             [pscustomobject]@{
-                Name      = $app.Name
+                Name      = Short $app.Name 40
                 Source    = $app.Source
-                Result    = if ($ok) { 'Updated' } else { "Failed (exit $code)" }
+                Result    = if ($ok) { 'Updated' } else { 'Failed' }
                 Restarted = [bool]$relaunch
+                Detail    = $reason
             }
         }
 
         if ($results) {
             Write-Host "`nSummary:" -ForegroundColor Green
-            $results | Format-Table -AutoSize
+            $results | Format-Table -Wrap -AutoSize
+
+            $restartNote = @($results | Where-Object { $_.Detail -eq 'Restart may be needed' })
+            if ($restartNote) {
+                Write-Host "A restart may be needed to finish: $(($restartNote.Name) -join ', ')" -ForegroundColor Yellow
+            }
+
+            # winget refuses to touch per-user installs from an elevated window
+            if ($userScopeFailed) {
+                Write-Host "`n$($userScopeFailed.Count) app(s) are installed per-user, and winget won't update those from an administrator window:" -ForegroundColor Yellow
+                $userScopeFailed | ForEach-Object { Write-Host "  - $($_.Name) [$($_.Id)]" }
+                $ans = Read-Host "Retry them now in a normal (non-admin) window? [y/N]"
+                if ($ans -match '^y') {
+                    $cmds  = ($userScopeFailed | ForEach-Object {
+                        "winget upgrade --id '$($_.Id)' --exact --silent --accept-package-agreements --accept-source-agreements"
+                    }) -join '; '
+                    # Launch through Explorer so the new window runs as the normal (non-elevated) user
+                    $ps1 = Join-Path $env:TEMP 'userscope-update.ps1'
+                    $cmd = Join-Path $env:TEMP 'userscope-update.cmd'
+                    $body = @(
+                        "`$elev = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)",
+                        "if (`$elev) { Write-Host 'This window is still elevated, so winget will refuse per-user packages. Run the commands below from a normal PowerShell instead:' -ForegroundColor Yellow; Write-Host '$($cmds -replace "'", "''")' }",
+                        "else { $cmds }",
+                        "Write-Host 'Done.'",
+                        "Read-Host 'Press Enter to close'"
+                    )
+                    Set-Content -Path $ps1 -Value $body
+                    Set-Content -Path $cmd -Value "@echo off`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$ps1`"" -Encoding ASCII
+                    Start-Process -FilePath explorer.exe -ArgumentList "`"$cmd`""
+                    Write-Host "Opened a normal-user window. Check it for the update result." -ForegroundColor Cyan
+                }
+            }
         }
         elseif (-not $deferred) {
             Write-Host "No updates performed."
